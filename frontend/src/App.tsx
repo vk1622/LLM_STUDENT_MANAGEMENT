@@ -2,13 +2,17 @@ import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import {
   apiGet,
-  apiPost,
+  apiPostStream,
   type AgentActivity,
+  type AnomalyReport,
+  type ChartSpec,
   type DashboardOverview,
   type DatabaseHealth,
+  type DatabaseRelationship,
   type DatabaseSchema,
   type DatabaseTable,
   type HistoryItem,
+  type QueryStep,
   type QueryResponse,
   type Row,
 } from "./api";
@@ -18,6 +22,7 @@ type PageId =
   | "workspace"
   | "analytics"
   | "database"
+  | "insights"
   | "activity"
   | "history"
   | "settings";
@@ -34,6 +39,7 @@ const navigation: Array<{ id: PageId; label: string; icon: string }> = [
   { id: "workspace", label: "AI workspace", icon: "AI" },
   { id: "analytics", label: "Analytics", icon: "AN" },
   { id: "database", label: "Database explorer", icon: "DB" },
+  { id: "insights", label: "Insights & anomalies", icon: "IN" },
   { id: "activity", label: "Agent activity", icon: "AG" },
   { id: "history", label: "Query history", icon: "HI" },
   { id: "settings", label: "Settings", icon: "ST" },
@@ -55,6 +61,10 @@ const pageCopy: Record<PageId, { title: string; description: string }> = {
   database: {
     title: "Database explorer",
     description: "Browse tables, columns, relationships, and sample rows.",
+  },
+  insights: {
+    title: "Insights & anomalies",
+    description: "Review unusual values calculated from actual database records.",
   },
   activity: {
     title: "Agent activity",
@@ -193,6 +203,121 @@ function BarChart({ rows, x, y }: { rows: Row[]; x: string; y: string }) {
   );
 }
 
+function Visualization({ rows, chart }: { rows: Row[]; chart: ChartSpec }) {
+  if (chart.type === "kpi") {
+    return (
+      <div className="insight-kpi-grid">
+        {(chart.metrics ?? []).map((metric) => (
+          <article className="insight-kpi" key={metric.label}>
+            <span>{metric.label.replaceAll("_", " ")}</span>
+            <strong>{formatNumber(metric.value)}</strong>
+          </article>
+        ))}
+      </div>
+    );
+  }
+  if (chart.type === "table") {
+    return <DataTable rows={rows} label="Comparison results" />;
+  }
+  const x = chart.x;
+  const y = chart.y;
+  if (!x || !y) return null;
+  if (chart.type === "bar") return <BarChart rows={rows} x={x} y={y} />;
+
+  const points = rows
+    .map((row, index) => ({
+      label: displayValue(row[x] ?? `Row ${index + 1}`),
+      series: chart.series ? displayValue(row[chart.series] ?? "Series") : "",
+      value: Number(row[y]),
+    }))
+    .filter((point) => Number.isFinite(point.value))
+    .slice(0, 10);
+  if (points.length === 0) return null;
+
+  if (chart.type === "line") {
+    const maximum = Math.max(...points.map((point) => Math.abs(point.value)), 1);
+    const groups = new Map<string, typeof points>();
+    points.forEach((point) => {
+      const group = groups.get(point.series) ?? [];
+      group.push(point);
+      groups.set(point.series, group);
+    });
+    const largestGroup = Math.max(...Array.from(groups.values(), (group) => group.length));
+    return (
+      <div className="chart-card">
+        <div className="section-title compact">
+          <div><h3>{y.replaceAll("_", " ")}</h3><p>Trend by {x.replaceAll("_", " ")}</p></div>
+        </div>
+        <svg className="line-chart" viewBox="0 0 600 190" role="img" aria-label={`${y} trend by ${x}`}>
+          <line x1="20" y1="150" x2="580" y2="150" />
+          {Array.from(groups.entries()).map(([series, group], groupIndex) => {
+            const coordinates = group.map((point, index) => ({
+              ...point,
+              x: 24 + index * (552 / Math.max(largestGroup - 1, 1)),
+              y: 145 - (Math.abs(point.value) / maximum) * 112,
+            }));
+            const color = `var(--chart-${groupIndex % 6})`;
+            return (
+              <g key={series || "trend"}>
+                <polyline points={coordinates.map((point) => `${point.x},${point.y}`).join(" ")} style={{ stroke: color }} />
+                {coordinates.map((point) => (
+                  <g key={`${point.label}-${point.x}`}>
+                    <circle cx={point.x} cy={point.y} r="4" style={{ stroke: color }} />
+                    {groupIndex === 0 && (
+                      <text x={point.x} y="172" textAnchor="middle">{point.label.slice(0, 12)}</text>
+                    )}
+                  </g>
+                ))}
+              </g>
+            );
+          })}
+        </svg>
+        {chart.series && (
+          <div className="line-legend">
+            {Array.from(groups.keys()).map((series, index) => (
+              <span key={series}>
+                <i style={{ background: `var(--chart-${index % 6})` }} />
+                {series}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const total = points.reduce((sum, point) => sum + Math.max(point.value, 0), 0);
+  let offset = 0;
+  const slices = points.map((point, index) => {
+    const amount = total ? Math.max(point.value, 0) / total * 100 : 0;
+    const start = offset;
+    offset += amount;
+    return { ...point, amount, start, color: `var(--chart-${index % 6})` };
+  });
+  const gradient = slices
+    .map((slice) => `${slice.color} ${slice.start}% ${slice.start + slice.amount}%`)
+    .join(", ");
+  return (
+    <div className="chart-card pie-layout">
+      <div className="section-title compact">
+        <div><h3>{y.replaceAll("_", " ")}</h3><p>Share by {x.replaceAll("_", " ")}</p></div>
+      </div>
+      <div className="pie-chart-wrap">
+        <div className="pie-chart" style={{ background: `conic-gradient(${gradient})` }} role="img" aria-label={`${y} distribution by ${x}`} />
+        <ul className="pie-legend">
+          {slices.map((slice) => (
+            <li key={slice.label}>
+              <span style={{ background: slice.color }} />
+              <strong>{slice.label}</strong>
+              <small>{slice.amount.toFixed(1)}%</small>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
+  );
+}
+
 function ActivityList({ activities }: { activities: AgentActivity[] }) {
   if (activities.length === 0) {
     return <EmptyState message="Ask a question in the AI workspace to see the agent timeline." />;
@@ -228,9 +353,12 @@ function App() {
   const [pageError, setPageError] = useState("");
   const [schema, setSchema] = useState<DatabaseSchema | null>(null);
   const [activities, setActivities] = useState<AgentActivity[]>([]);
+  const [liveActivities, setLiveActivities] = useState<AgentActivity[]>([]);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [anomalyReport, setAnomalyReport] = useState<AnomalyReport | null>(null);
   const [databaseStatus, setDatabaseStatus] = useState<DatabaseHealth | null>(null);
   const [selectedTable, setSelectedTable] = useState("");
+  const [selectedSchemaTable, setSelectedSchemaTable] = useState("");
   const [selectedColumn, setSelectedColumn] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [question, setQuestion] = useState("");
@@ -280,6 +408,8 @@ function App() {
       try {
         if (page === "analytics" || page === "database") {
           setSchema(await apiGet<DatabaseSchema>("/api/database/schema"));
+        } else if (page === "insights") {
+          setAnomalyReport(await apiGet<AnomalyReport>("/api/analytics/anomalies"));
         } else if (page === "activity") {
           const response = await apiGet<{ activities: AgentActivity[] }>(
             `/api/agent/activity/${encodeURIComponent(sessionId)}`,
@@ -310,6 +440,12 @@ function App() {
     }
   }, [schema, selectedTable]);
 
+  useEffect(() => {
+    if (schema && !schema.tables.some((table) => table.name === selectedSchemaTable)) {
+      setSelectedSchemaTable(schema.tables[0]?.name ?? "");
+    }
+  }, [schema, selectedSchemaTable]);
+
   const currentTable = schema?.tables.find((table) => table.name === selectedTable);
   const numericColumns =
     currentTable
@@ -338,13 +474,18 @@ function App() {
     }]);
     setQuestion("");
     setQueryError("");
+    setLiveActivities([]);
     setSubmitting(true);
 
     try {
-      const result = await apiPost<QueryResponse>("/api/agent/query", {
-        question: prompt,
-        session_id: sessionId,
-      });
+      const result = await apiPostStream(
+        "/api/agent/query/stream",
+        { question: prompt, session_id: sessionId },
+        (activity) => {
+          setActivities((current) => [...current, activity]);
+          setLiveActivities((current) => [...current, activity]);
+        },
+      );
       setMessages((current) => [...current, {
         id: window.crypto.randomUUID(),
         role: "assistant",
@@ -352,6 +493,7 @@ function App() {
         result,
       }]);
       setActivities(result.activities);
+      setLiveActivities(result.activities);
       void apiGet<DashboardOverview>("/api/dashboard/overview")
         .then(setOverview)
         .catch((error: unknown) => setOverviewError(messageFrom(error)));
@@ -379,6 +521,7 @@ function App() {
     pageContent = (
       <WorkspacePage
         messages={messages}
+        activities={liveActivities}
         question={question}
         submitting={submitting}
         error={queryError}
@@ -408,7 +551,20 @@ function App() {
     ) : pageError ? (
       <ErrorBanner message={pageError} />
     ) : (
-      <DatabasePage tables={schema?.tables ?? []} />
+      <DatabasePage
+        tables={schema?.tables ?? []}
+        relationships={schema?.relationships ?? []}
+        selectedTable={selectedSchemaTable}
+        onSelectTable={setSelectedSchemaTable}
+      />
+    );
+  } else if (page === "insights") {
+    pageContent = pageLoading ? (
+      <LoadingState />
+    ) : pageError ? (
+      <ErrorBanner message={pageError} />
+    ) : (
+      <InsightsPage report={anomalyReport} />
     );
   } else if (page === "activity") {
     pageContent = pageLoading ? (
@@ -573,6 +729,12 @@ function App() {
               icon="AN"
               onClick={() => onNavigate("analytics")}
             />
+            <QuickCard
+              label="Review data insights"
+              description="Find unusual values in database records."
+              icon="IN"
+              onClick={() => onNavigate("insights")}
+            />
           </div>
         </section>
 
@@ -619,6 +781,7 @@ function App() {
 
   function WorkspacePage({
     messages: chatMessages,
+    activities: currentActivities,
     question: currentQuestion,
     submitting: isSubmitting,
     error,
@@ -626,6 +789,7 @@ function App() {
     onSubmit,
   }: {
     messages: ChatMessage[];
+    activities: AgentActivity[];
     question: string;
     submitting: boolean;
     error: string;
@@ -716,19 +880,17 @@ function App() {
 
         <aside className="workspace-aside">
           <div className="aside-card">
-            <div className="aside-icon">✦</div>
-            <h3>How it works</h3>
-            <ol className="how-list">
-              <li><span>1</span> Your question is matched to the database schema.</li>
-              <li><span>2</span> A read-only query is generated and validated.</li>
-              <li><span>3</span> Results are summarized here for you.</li>
-            </ol>
+            <div className="section-title compact">
+              <div><h3>Live agent activity</h3><p>Steps update as the investigation runs.</p></div>
+              {isSubmitting && <span className="live-indicator">LIVE</span>}
+            </div>
+            <ActivityList activities={currentActivities} />
           </div>
           <div className="aside-card safety-card">
             <span className="safety-mark">✓</span>
             <div>
-              <strong>Safe by design</strong>
-              <p>Queries are restricted to read-only SELECT statements.</p>
+              <strong>Evidence first</strong>
+              <p>Each query is validated as read-only, and unsupported data is called out.</p>
             </div>
           </div>
         </aside>
@@ -803,12 +965,88 @@ function App() {
     );
   }
 
-  function DatabasePage({ tables }: { tables: DatabaseTable[] }) {
+  function DatabasePage({
+    tables,
+    relationships,
+    selectedTable: activeTable,
+    onSelectTable,
+  }: {
+    tables: DatabaseTable[];
+    relationships: DatabaseRelationship[];
+    selectedTable: string;
+    onSelectTable: (table: string) => void;
+  }) {
     if (tables.length === 0) return <EmptyState message="No database tables were found." />;
     return (
-      <div className="database-list">
+      <>
+        <section className="section-block schema-explorer">
+          <div className="section-title">
+            <div>
+              <h2>Relationship explorer</h2>
+              <p>Choose a table to inspect verified joins and inferred candidates.</p>
+            </div>
+          </div>
+          <div className="relationship-workspace">
+            <div className="relationship-table-list" aria-label="Database tables">
+              {tables.map((table) => (
+                <button
+                  aria-pressed={activeTable === table.name}
+                  className={`relationship-table-node ${activeTable === table.name ? "selected" : ""}`}
+                  key={table.name}
+                  onClick={() => onSelectTable(table.name)}
+                  type="button"
+                >
+                  <strong>{table.name}</strong>
+                  <span>{formatNumber(table.row_count)} rows · {table.columns.length} columns</span>
+                </button>
+              ))}
+            </div>
+            <div className="relationship-detail">
+              <h3>{activeTable || "Select a table"}</h3>
+              {relationships.filter((relationship) =>
+                relationship.source_table === activeTable || relationship.target_table === activeTable,
+              ).length ? (
+                <ul>
+                  {relationships
+                    .filter((relationship) =>
+                      relationship.source_table === activeTable || relationship.target_table === activeTable,
+                    )
+                    .map((relationship) => {
+                      const connectedTable = relationship.source_table === activeTable
+                        ? relationship.target_table
+                        : relationship.source_table;
+                      return (
+                        <li key={`${relationship.source_table}.${relationship.source_column}-${relationship.target_table}`}>
+                          <button
+                            className="relationship-link"
+                            onClick={() => onSelectTable(connectedTable)}
+                            type="button"
+                          >
+                            <span>
+                              {relationship.source_table}.{relationship.source_column}
+                              <span aria-hidden="true"> ↔ </span>
+                              {relationship.target_table}.{relationship.target_column}
+                            </span>
+                            <small className={relationship.kind}>
+                              {relationship.kind === "declared"
+                                ? "Verified foreign key"
+                                : `Inferred candidate · ${relationship.confidence}`}
+                            </small>
+                          </button>
+                          <p>{relationship.reason}</p>
+                        </li>
+                      );
+                    })}
+                </ul>
+              ) : (
+                <EmptyState message="No declared or unambiguous candidate relationships for this table." />
+              )}
+            </div>
+          </div>
+        </section>
+        <div className="database-list">
         {tables.map((table) => (
-          <details className="table-card" key={table.name}>
+          <details className="table-card" key={table.name} open={activeTable === table.name}>
             <summary>
               <span className="table-symbol">T</span>
               <span className="table-card-name">{table.name}</span>
@@ -847,7 +1085,57 @@ function App() {
             </div>
           </details>
         ))}
-      </div>
+        </div>
+      </>
+    );
+  }
+
+  function InsightsPage({ report }: { report: AnomalyReport | null }) {
+    if (!report) return <EmptyState message="Anomaly analysis is not available." />;
+    return (
+      <>
+        <section className="metric-grid" aria-label="Anomaly scan coverage">
+          <MetricCard label="Numeric fields scanned" value={formatNumber(report.columns_scanned)} accent="blue" />
+          <MetricCard label="Rows per field" value={`Up to ${formatNumber(report.row_limit)}`} accent="violet" />
+          <MetricCard label="Signals found" value={formatNumber(report.anomalies.length)} accent="amber" />
+          <MetricCard label="Detection method" value="IQR" accent="teal" />
+        </section>
+        <section className="section-block">
+          <div className="section-title">
+            <div>
+              <h2>Observed anomaly signals</h2>
+              <p>{report.method}. These are statistical flags, not proof of data errors or causes.</p>
+            </div>
+          </div>
+          <div className="coverage-note">{report.coverage_note}</div>
+          {report.anomalies.length === 0 ? (
+            <EmptyState message="No outliers were detected in the scanned numeric fields." />
+          ) : (
+            <div className="anomaly-grid">
+              {report.anomalies.map((anomaly) => (
+                <article className="anomaly-card" key={`${anomaly.table}.${anomaly.column}`}>
+                  <div className="anomaly-heading">
+                    <div><h3>{anomaly.table}.{anomaly.column}</h3><span>{anomaly.method}</span></div>
+                    <strong>{formatNumber(anomaly.outlier_count)} flagged</strong>
+                  </div>
+                  <p>
+                    Evaluated {formatNumber(anomaly.sampled_rows)} of {formatNumber(anomaly.total_rows)} rows.
+                    {" "}{anomaly.coverage_complete ? "Full table coverage." : "Partial coverage; signals may be incomplete."}
+                  </p>
+                  <p className="anomaly-threshold">
+                    Expected range: {anomaly.lower_bound} to {anomaly.upper_bound}
+                  </p>
+                  <DataTable
+                    rows={anomaly.sample_records}
+                    label={`${anomaly.table} ${anomaly.column} flagged records`}
+                    emptyMessage="No flagged records."
+                  />
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+      </>
     );
   }
 
@@ -968,22 +1256,74 @@ function QueryDetails({
   result: QueryResponse;
   onAsk: (value: string) => void;
 }) {
-  const records = result.execution?.records ?? [];
-  const chart = result.analysis?.chart;
+  const [reportError, setReportError] = useState("");
+  const queries: QueryStep[] = result.queries.length
+    ? result.queries
+    : [{
+        id: "result",
+        title: "Query result",
+        question: result.question,
+        sql: result.sql,
+        status: result.execution.status,
+        execution: result.execution,
+        analysis: { chart: result.analysis.chart },
+      }];
 
   return (
     <div className="query-result">
       {result.error && <ErrorBanner message={result.error} />}
-      {records.length > 0 && <DataTable rows={records} label="Query result records" />}
-      {chart && records.length > 0 && <BarChart rows={records} x={chart.x} y={chart.y} />}
-      <details className="sql-details">
-        <summary>SQL and execution details</summary>
-        <pre><code>{result.sql || "No SQL generated."}</code></pre>
-        <div className="execution-meta">
-          <span>{result.execution?.validation || "Validated read-only query"}</span>
-          <span>{formatNumber(result.execution?.duration_ms ?? 0)} ms</span>
-        </div>
-      </details>
+      <button
+        className="button button-secondary report-button"
+        onClick={async () => {
+          try {
+            const { downloadInvestigationReport } = await import("./report");
+            downloadInvestigationReport(result);
+            setReportError("");
+          } catch (error) {
+            setReportError(messageFrom(error));
+          }
+        }}
+        type="button"
+      >
+        Download PDF report
+      </button>
+      {reportError && <ErrorBanner message={reportError} />}
+      {queries.map((query) => {
+        const records = query.execution?.records ?? [];
+        return (
+          <section className="query-step" key={query.id}>
+            <div className="query-step-heading">
+              <div><h3>{query.title}</h3><p>{query.question}</p></div>
+              <span className={`status-tag ${query.status === "success" ? "success" : "failed"}`}>
+                {query.status}
+              </span>
+            </div>
+            {query.execution.error && <ErrorBanner message={query.execution.error} />}
+            {records.length > 0 && <DataTable rows={records} label={`${query.title} result records`} />}
+            {query.analysis?.chart && records.length > 0 && (
+              <Visualization rows={records} chart={query.analysis.chart} />
+            )}
+            <details className="sql-details">
+              <summary>SQL and execution details</summary>
+              <pre><code>{query.sql || "No SQL executed."}</code></pre>
+              <div className="execution-meta">
+                <span>{query.execution?.validation || "Validated read-only query"}</span>
+                <span>{formatNumber(query.execution?.duration_ms ?? 0)} ms</span>
+              </div>
+            </details>
+          </section>
+        );
+      })}
+      {(result.analysis?.recommendations ?? []).length > 0 && (
+        <section className="recommendation-card">
+          <h3>Evidence-based recommendations</h3>
+          <ul>
+            {result.analysis.recommendations?.map((recommendation) => (
+              <li key={recommendation}>{recommendation}</li>
+            ))}
+          </ul>
+        </section>
+      )}
       {result.follow_up_questions.length > 0 && (
         <div className="follow-up-list">
           {result.follow_up_questions.map((followUp) => (

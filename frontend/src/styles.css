@@ -462,7 +462,7 @@ h1 {
 
 .quick-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 12px;
 }
 
@@ -1630,5 +1630,396 @@ td {
   th,
   td {
     padding: 9px 10px;
+  }
+}
+
+:root {
+  --chart-0: #315fd5;
+  --chart-1: #168f83;
+  --chart-2: #8056bd;
+  --chart-3: #de8b2b;
+  --chart-4: #cc4f5b;
+  --chart-5: #4385ba;
+}
+
+.button-secondary {
+  border-color: #cbd8f2;
+  background: #f7f9ff;
+  color: #234ab0;
+}
+
+.report-button {
+  justify-self: start;
+}
+
+.query-step {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #e8edf4;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.query-step-heading,
+.anomaly-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.query-step-heading h3,
+.anomaly-heading h3,
+.recommendation-card h3 {
+  margin: 0 0 4px;
+  font-size: 12px;
+}
+
+.query-step-heading p {
+  margin: 0;
+  color: #778398;
+  font-size: 10px;
+}
+
+.status-tag.success {
+  background: #eaf7ef;
+  color: #26734a;
+}
+
+.status-tag.failed {
+  background: #fff0f0;
+  color: #a53d3d;
+}
+
+.recommendation-card {
+  padding: 13px 15px;
+  border: 1px solid #dceee3;
+  border-radius: 9px;
+  background: #f7fcf8;
+  color: #3c6348;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.recommendation-card ul {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+
+.live-indicator {
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: #eaf7ef;
+  color: #26734a;
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: .06em;
+}
+
+.workspace-aside .timeline {
+  max-height: 490px;
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.workspace-aside .timeline-item {
+  gap: 9px;
+  padding-bottom: 12px;
+}
+
+.workspace-aside .timeline-heading {
+  flex-wrap: wrap;
+  font-size: 10px;
+}
+
+.workspace-aside .timeline-content p {
+  font-size: 9px;
+}
+
+.relationship-workspace {
+  display: grid;
+  grid-template-columns: minmax(190px, .75fr) minmax(0, 1.25fr);
+  gap: 13px;
+}
+
+.relationship-table-list {
+  display: grid;
+  align-content: start;
+  gap: 7px;
+}
+
+.relationship-table-node {
+  display: grid;
+  gap: 5px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  color: #34425a;
+  text-align: left;
+}
+
+.relationship-table-node:hover,
+.relationship-table-node.selected {
+  border-color: #9eb8ef;
+  background: #f6f8ff;
+}
+
+.relationship-table-node strong {
+  font-size: 11px;
+}
+
+.relationship-table-node span {
+  color: #7a879a;
+  font-size: 9px;
+}
+
+.relationship-detail {
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.relationship-detail h3 {
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.relationship-detail ul {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.relationship-detail li {
+  padding-bottom: 9px;
+  border-bottom: 1px solid #edf0f5;
+}
+
+.relationship-link {
+  display: grid;
+  width: 100%;
+  gap: 7px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #34425a;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.relationship-link > span {
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.relationship-link small {
+  justify-self: start;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: #eef4ff;
+  color: #315fd5;
+  font-size: 8px;
+}
+
+.relationship-link small.inferred {
+  background: #fff5e5;
+  color: #93600c;
+}
+
+.relationship-detail li p {
+  margin: 6px 0 0;
+  color: #8490a2;
+  font-size: 9px;
+}
+
+.anomaly-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.anomaly-card {
+  padding: 15px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: #fff;
+}
+
+.anomaly-heading h3 {
+  overflow-wrap: anywhere;
+}
+
+.anomaly-heading span,
+.anomaly-card > p {
+  color: #778398;
+  font-size: 9px;
+}
+
+.anomaly-heading > strong {
+  flex: 0 0 auto;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #fff5e5;
+  color: #93600c;
+  font-size: 9px;
+}
+
+.anomaly-card > p {
+  margin: 8px 0;
+  line-height: 1.5;
+}
+
+.anomaly-card .anomaly-threshold {
+  color: #46546b;
+  font-weight: 700;
+}
+
+.coverage-note {
+  padding: 10px 12px;
+  margin-bottom: 13px;
+  border: 1px solid #dbe5f5;
+  border-radius: 8px;
+  background: #f7f9fd;
+  color: #5f6e84;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.insight-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.insight-kpi {
+  display: grid;
+  gap: 8px;
+  padding: 13px;
+  border: 1px solid #e4eaf5;
+  border-radius: 9px;
+  background: #f8faff;
+}
+
+.insight-kpi span {
+  color: #69768a;
+  font-size: 9px;
+  text-transform: capitalize;
+}
+
+.insight-kpi strong {
+  color: #234ab0;
+  font-size: 18px;
+}
+
+.pie-chart-wrap {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+
+.pie-chart {
+  width: 150px;
+  height: 150px;
+  flex: 0 0 auto;
+  border: 1px solid #e8edf4;
+  border-radius: 50%;
+}
+
+.pie-legend {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pie-legend li {
+  display: grid;
+  grid-template-columns: 9px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  color: #46546b;
+  font-size: 10px;
+}
+
+.pie-legend li > span {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+
+.pie-legend small {
+  color: #778398;
+}
+
+.line-chart {
+  width: 100%;
+  overflow: visible;
+}
+
+.line-chart line {
+  stroke: #cdd6e4;
+  stroke-width: 1;
+}
+
+.line-chart polyline {
+  fill: none;
+  stroke: #315fd5;
+  stroke-width: 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.line-chart circle {
+  fill: #fff;
+  stroke: #315fd5;
+  stroke-width: 3;
+}
+
+.line-chart text {
+  fill: #69768a;
+  font-size: 11px;
+}
+
+.line-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  margin-top: 6px;
+}
+
+.line-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #69768a;
+  font-size: 9px;
+}
+
+.line-legend i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+@media (max-width: 700px) {
+  .relationship-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pie-chart-wrap {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .pie-legend {
+    width: 100%;
   }
 }

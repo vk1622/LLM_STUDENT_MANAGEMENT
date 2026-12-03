@@ -24,9 +24,20 @@ The Vercel build runs the Vite production build and serves its static output thr
 
 ## LLM configuration
 
-Set `GEMINI_API_KEY` or `OPENAI_API_KEY` in `.env`. Without a key, the app reports the configuration requirement and can use only clearly labeled local schema-safe fallback SQL for basic questions.
+Set `GEMINI_API_KEY` or `OPENAI_API_KEY` in `.env`. With a key, the agent can plan up to four investigation steps and generate a separately validated read-only query for each. Without a key, it uses a bounded local plan and supports only common schema-safe query patterns; the response labels this limitation.
 
 Set `UNIVERSITY_DATABASE_PATH` to the absolute path of the real supplied university SQLite database.
+
+## Intelligence features
+
+- The AI workspace streams investigation stages while the agent plans, generates, validates, executes, and checks each query.
+- Query results select a suitable KPI, bar, line, pie, or comparison-table view automatically.
+- The Insights page flags numerical outliers using the 1.5x interquartile-range rule. Scans are capped at `MAX_ROWS` per field and report whether coverage was complete; flags are signals, not proof of errors or causes.
+- The Database explorer distinguishes declared foreign keys from inferred join candidates and lets users navigate between connected tables.
+- Each investigation can be downloaded as a PDF with its question, findings, statistics, charts, supporting records, SQL, and qualified recommendations.
+- Recommendations are based on returned data. If a faculty roster or capacity data is missing, the agent states that faculty strength or availability cannot be measured.
+
+The agent sends the question and schema metadata to the configured LLM provider to plan and generate SQL. Query result records are analyzed locally and are not included in LLM prompts.
 
 ## Security
 

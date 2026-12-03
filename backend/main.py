@@ -1,14 +1,20 @@
+import asyncio
+import json
 import os
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
+from threading import Thread
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from agent.graph import AutonomousAgent
 from agent.memory import ConversationMemory
 from backend.schemas import AgentQueryRequest, AgentQueryResponse
+from analytics.analysis import detect_database_anomalies
 from config.settings import resolve_database_path, settings
 from database.connection import DatabaseManager
 from database.schema_inspector import SchemaInspector
@@ -69,7 +75,6 @@ def database_schema():
 def dashboard_overview():
     try:
         tables = inspector.tables()
-        schema = inspector.schema()
         return {
             "status": "connected",
             "temporary_fixture": database.status()["is_temporary_fixture"],
@@ -97,16 +102,61 @@ def agent_query(request: AgentQueryRequest):
         result = agent.run(request.question, session_id=session_id, context=context)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Agent execution failed: {exc}")
-    record = {
-        "query_id": len(memory.get(session_id)) + 1,
-        "session_id": session_id,
-        "question": request.question,
-        "timestamp": __import__("datetime").datetime.now().isoformat(),
-        "result": result,
-    }
-    memory.add(session_id, record)
-    memory.add("global", record)
+    _record_query(session_id, request.question, result)
     return AgentQueryResponse(**result)
+
+
+@app.post("/api/agent/query/stream")
+async def agent_query_stream(request: AgentQueryRequest):
+    session_id = request.session_id or "global"
+    context = memory.get(session_id)
+    events: asyncio.Queue = asyncio.Queue()
+    complete = object()
+    loop = asyncio.get_running_loop()
+
+    def publish(event):
+        loop.call_soon_threadsafe(events.put_nowait, event)
+
+    def run_agent():
+        try:
+            result = agent.run(
+                request.question,
+                session_id=session_id,
+                context=context,
+                activity_callback=lambda activity: publish({
+                    "type": "activity",
+                    "activity": activity,
+                }),
+            )
+            _record_query(session_id, request.question, result)
+            publish({"type": "result", "result": result})
+        except Exception as exc:
+            publish({"type": "error", "message": f"Agent execution failed: {exc}"})
+        finally:
+            publish(complete)
+
+    Thread(target=run_agent, daemon=True).start()
+
+    async def stream_events():
+        while True:
+            event = await events.get()
+            if event is complete:
+                break
+            yield f"data: {json.dumps(event, default=str)}\n\n"
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/analytics/anomalies")
+def analytics_anomalies():
+    try:
+        return detect_database_anomalies(database, inspector, settings.max_rows)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Anomaly analysis failed: {exc}")
 
 
 @app.get("/api/agent/activity/{session_id}")
@@ -128,6 +178,18 @@ def history_item(query_id: int):
         if record["query_id"] == query_id:
             return record
     raise HTTPException(status_code=404, detail="Query history item not found")
+
+
+def _record_query(session_id: str, question: str, result: dict) -> None:
+    record = {
+        "query_id": len(memory.get(session_id)) + 1,
+        "session_id": session_id,
+        "question": question,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "result": result,
+    }
+    memory.add(session_id, record)
+    memory.add("global", record)
 
 
 frontend_dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"

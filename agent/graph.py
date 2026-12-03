@@ -1,14 +1,18 @@
 import re
 from datetime import datetime, timezone
+from typing import Callable
 from uuid import uuid4
 
+import requests
+
 from agent.llm_provider import LLMConfigurationError, LLMProvider
-from agent.state import AgentState
+from agent.state import Activity, AgentState
 from analytics.analysis import analyse_records
 from config.settings import settings
 from database.connection import DatabaseManager
 from database.query_executor import QueryExecutor
 from database.schema_inspector import SchemaInspector
+from database.sql_validator import validate_readonly_sql
 
 
 class AutonomousAgent:
@@ -17,74 +21,276 @@ class AutonomousAgent:
         self.schema = SchemaInspector(self.database)
         self.provider = LLMProvider()
 
-    def run(self, question: str, session_id: str | None = None, context: list[dict] | None = None) -> dict:
+    def run(
+        self,
+        question: str,
+        session_id: str | None = None,
+        context: list[dict] | None = None,
+        activity_callback: Callable[[Activity], None] | None = None,
+    ) -> dict:
         state: AgentState = {
             "session_id": session_id or str(uuid4()),
             "question": question,
             "context": context or [],
             "attempts": 0,
             "activities": [],
+            "warnings": [],
+            "steps": [],
+            "queries": [],
         }
-        state = self._stage(state, "Understanding intent", "Identifying requested data and operations")
+
+        def stage(name: str, message: str, status: str = "running") -> None:
+            activity: Activity = {
+                "stage": name,
+                "status": status,
+                "message": message,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            state["activities"].append(activity)
+            if activity_callback:
+                activity_callback(activity)
+
+        stage("Understanding question", "Identifying requested data and operations")
         state["intent"] = self._understand_intent(question)
-        state = self._stage(state, "Inspecting schema", "Discovering tables, columns and relationships")
+        stage("Understanding question", "Question intent identified", "completed")
+
+        stage("Inspecting database schema", "Discovering tables, columns, and join candidates")
+        state["schema_summary"] = self.schema.llm_schema_summary()
+        table_names = {table["name"] for table in self.schema.tables()}
+        stage("Inspecting database schema", "Schema inspection completed", "completed")
+
+        stage("Planning operations", "Breaking the request into bounded investigation steps")
         try:
-            state["schema_summary"] = self.schema.llm_schema_summary()
-        except Exception as exc:
-            state["error"] = str(exc)
-            return self._finish_state(state)
+            plan = self.provider.plan_investigation(question, state["schema_summary"])
+        except LLMConfigurationError as exc:
+            state["warnings"].append(str(exc))
+            plan = self._deterministic_plan(question)
+            stage("Planning operations", "Using a local plan because no model is configured", "completed")
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            state["warnings"].append(
+                "The model planner was unavailable or returned an invalid plan; a bounded local plan was used."
+            )
+            plan = self._deterministic_plan(question)
+            stage("Planning operations", "Using a local plan after a planner error", "completed")
+        else:
+            stage("Planning operations", f"Created {len(plan)} investigation step(s)", "completed")
+        state["plan"] = plan
 
-        state = self._stage(state, "Planning operations", "Building an execution plan")
-        state["plan"] = self._plan(state["intent"])
+        executor = QueryExecutor(self.database, table_names, settings.max_rows)
+        for step in plan:
+            step_result = self._execute_step(
+                step,
+                state,
+                executor,
+                table_names,
+                stage,
+            )
+            state["steps"].append(step_result)
 
-        while state["attempts"] < settings.agent_max_attempts:
+        successful_steps = [step for step in state["steps"] if step["status"] == "success"]
+        state["queries"] = [
+            {
+                "id": step["id"],
+                "title": step["title"],
+                "question": step["question"],
+                "sql": step["sql"],
+                "status": step["status"],
+                "execution": step["execution"],
+                "analysis": step["analysis"],
+            }
+            for step in state["steps"]
+        ]
+        if successful_steps:
+            latest = successful_steps[-1]
+            state["sql"] = latest["sql"]
+            state["execution"] = latest["execution"]
+            visualizations = [
+                {"step_id": step["id"], "title": step["title"], **step["analysis"]}
+                for step in successful_steps
+            ]
+            recommendations = self._recommendations(question, successful_steps)
+            state["analysis"] = {
+                "summary": {
+                    "successful_steps": len(successful_steps),
+                    "total_steps": len(state["steps"]),
+                    "records_returned": sum(
+                        len(step["execution"]["records"]) for step in successful_steps
+                    ),
+                },
+                "chart": next(
+                    (item["chart"] for item in reversed(visualizations) if item.get("chart")),
+                    None,
+                ),
+                "visualizations": visualizations,
+                "recommendations": recommendations,
+            }
+            stage("Validating findings", "Findings are linked to successful query results", "completed")
+            state["answer"] = self._build_answer(state, successful_steps)
+            state["follow_up_questions"] = self._follow_up_questions(question)
+        else:
+            state["error"] = "No investigation steps completed successfully."
+            failed = next(
+                (step["execution"] for step in reversed(state["steps"])),
+                {"status": "error", "records": [], "columns": [], "duration_ms": 0},
+            )
+            state["sql"] = next((step["sql"] for step in reversed(state["steps"]) if step["sql"]), "")
+            state["execution"] = failed
+            state["analysis"] = {
+                "summary": {"successful_steps": 0, "total_steps": len(state["steps"])},
+                "chart": None,
+                "visualizations": [],
+                "recommendations": [],
+            }
+            reasons = [
+                f'{step["title"]}: {step.get("error", "query failed")}'
+                for step in state["steps"]
+            ]
+            state["answer"] = " ".join(reasons) or (
+                "The investigation could not be completed. Review the activity details and SQL errors."
+            )
+            state["follow_up_questions"] = []
+
+        return self._finish_state(state, stage)
+
+    def _execute_step(
+        self,
+        step: dict,
+        state: AgentState,
+        executor: QueryExecutor,
+        table_names: set[str],
+        stage: Callable[[str, str, str], None],
+    ) -> dict:
+        title = step["title"]
+        step_question = step["question"]
+        unsupported = self._unsupported_reason(step_question, state["schema_summary"])
+        if unsupported:
+            stage("Validating evidence", f"{title}: {unsupported}", "error")
+            return {
+                "id": step["id"],
+                "title": title,
+                "question": step_question,
+                "status": "unsupported",
+                "sql": "",
+                "execution": {
+                    "status": "unsupported",
+                    "records": [],
+                    "columns": [],
+                    "duration_ms": 0,
+                    "validation": "Not executed: required data is absent",
+                    "error": unsupported,
+                },
+                "analysis": {"summary": {"record_count": 0}, "chart": None, "recommendations": []},
+                "error": unsupported,
+            }
+
+        sql = ""
+        execution = {
+            "status": "error",
+            "records": [],
+            "columns": [],
+            "duration_ms": 0,
+            "validation": "Not executed",
+            "error": "Query was not executed",
+        }
+        attempt_context = list(state["context"])
+
+        for attempt in range(1, settings.agent_max_attempts + 1):
             state["attempts"] += 1
-            state = self._stage(state, "Generating SQL", f"Attempt {state['attempts']} of {settings.agent_max_attempts}")
+            stage("Generating SQL", f"{title}: generating a read-only query (attempt {attempt})", "running")
             try:
-                state["sql"] = self._generate_sql(question, state)
+                sql = self.provider.generate_sql(
+                    step_question,
+                    state["schema_summary"],
+                    attempt_context,
+                )
             except LLMConfigurationError as exc:
-                state["error"] = None
-                state["warning"] = str(exc)
-                state["sql"] = self._deterministic_sql(question, state["schema_summary"])
-                state = self._stage(state, "Deterministic fallback", "Using schema-safe local SQL generation", "completed")
-            except Exception as exc:
-                state["error"] = f"LLM generation failed: {exc}"
-                state["sql"] = self._deterministic_sql(question, state["schema_summary"])
+                if str(exc) not in state["warnings"]:
+                    state["warnings"].append(str(exc))
+                sql = self._deterministic_sql(step_question, state["schema_summary"])
+                if not sql:
+                    execution["error"] = (
+                        "No safe local SQL pattern matches this question; configure an LLM provider "
+                        "or refine the question."
+                    )
+                    stage("Generating SQL", f"{title}: {execution['error']}", "error")
+                    break
+                stage("Generating SQL", f"{title}: using local SQL generation", "completed")
+            except requests.RequestException:
+                warning = "The SQL model was unavailable; local SQL generation was used for this step."
+                if warning not in state["warnings"]:
+                    state["warnings"].append(warning)
+                sql = self._deterministic_sql(step_question, state["schema_summary"])
+                if not sql:
+                    execution["error"] = (
+                        "No safe local SQL pattern matches this question; the model was unavailable."
+                    )
+                    stage("Generating SQL", f"{title}: {execution['error']}", "error")
+                    break
+                stage("Generating SQL", f"{title}: using local SQL after a model error", "completed")
+            else:
+                stage("Generating SQL", f"{title}: SQL generated", "completed")
 
-            state = self._stage(state, "Validating SQL", "Checking syntax and read-only restrictions")
-            schema = self.schema.schema()
-            tables = {table["name"] for table in schema["tables"]}
-            executor = QueryExecutor(self.database, tables, settings.max_rows)
-            execution = executor.execute(state["sql"])
-            state["execution"] = execution
+            stage("Validating SQL", f"{title}: checking syntax, tables, and read-only rules", "running")
+            valid, validation_message, validated_sql = validate_readonly_sql(
+                sql,
+                table_names,
+                settings.max_rows,
+            )
+            if not valid:
+                execution = executor.execute(sql)
+                stage("Validating SQL", f"{title}: {validation_message}", "error")
+            else:
+                stage("Validating SQL", f"{title}: read-only query validated", "completed")
+                stage("Executing query", f"{title}: querying the active database", "running")
+                execution = executor.execute(validated_sql)
+                stage(
+                    "Executing query",
+                    f"{title}: returned {len(execution['records'])} row(s)",
+                    "completed" if execution["status"] == "success" else "error",
+                )
+
             if execution["status"] == "success":
-                state = self._stage(state, "Executing query", "Query executed against the read-only database")
-                break
-            state = self._stage(state, "Query recovery", execution.get("validation") or execution.get("error", "Unknown error"), "error")
+                records = execution["records"]
+                columns = execution["columns"]
+                if any(set(record) != set(columns) for record in records):
+                    execution["status"] = "error"
+                    execution["error"] = "Query rows did not match the returned column list."
+                else:
+                    stage(
+                        "Validating results",
+                        f"{title}: checked {len(records)} returned row(s) against the query columns",
+                        "completed",
+                    )
+                    break
 
-        if not state.get("execution") or state["execution"]["status"] != "success":
-            state["error"] = state["execution"].get("error") or state["execution"].get("validation", "Query could not be executed")
-            return self._finish_state(state)
+            error = execution.get("error") or execution.get("validation") or "Query failed"
+            stage("Query recovery", f"{title}: {error}", "error")
+            attempt_context.append({
+                "question": step_question,
+                "sql": sql,
+                "error": error,
+            })
 
-        state = self._stage(state, "Analysing results", "Calculating summaries and selecting visualisations")
-        state["analysis"] = analyse_records(state["execution"]["records"], state["execution"]["columns"], question)
-        state = self._stage(state, "Preparing response", "Communicating findings and follow-up questions")
-        state["answer"] = self._build_answer(state)
-        state["follow_up_questions"] = self._follow_up_questions(question)
-        return self._finish_state(state)
-
-    def _stage(self, state: AgentState, stage: str, message: str, status: str = "running") -> AgentState:
-        state.setdefault("activities", []).append({
-            "stage": stage,
-            "status": status,
-            "message": message,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
-        return state
+        result = {
+            "id": step["id"],
+            "title": title,
+            "question": step_question,
+            "status": execution["status"],
+            "sql": execution.get("sql", sql),
+            "execution": execution,
+            "analysis": (
+                analyse_records(execution["records"], execution["columns"], step_question)
+                if execution["status"] == "success"
+                else {"summary": {"record_count": 0}, "chart": None, "recommendations": []}
+            ),
+        }
+        if execution["status"] != "success":
+            result["error"] = execution.get("error") or execution.get("validation")
+        return result
 
     def _understand_intent(self, question: str) -> dict:
         question_lower = question.lower()
-        if any(word in question_lower for word in ("compare", "highest", "average", "average", "statistics")):
+        if any(word in question_lower for word in ("compare", "highest", "average", "statistics")):
             intent = "comparison"
         elif any(word in question_lower for word in ("list", "show", "find", "which", "who")):
             intent = "retrieval"
@@ -94,12 +300,25 @@ class AutonomousAgent:
             intent = "investigation"
         return {"intent": intent, "question": question}
 
-    def _plan(self, intent: dict) -> list[str]:
-        return ["Inspect relevant tables", "Generate a SELECT query", "Validate read-only SQL",
-                "Execute and analyse results", "Prepare an evidence-based response"]
-
-    def _generate_sql(self, question: str, state: AgentState) -> str:
-        return self.provider.generate_sql(question, state["schema_summary"], state["context"])
+    def _deterministic_plan(self, question: str) -> list[dict]:
+        clauses = [
+            clause.strip(" ,")
+            for clause in re.split(
+                r";\s*|,\s*(?=(?:and\s+)?(?:compare|identify|find|calculate|show|list|measure|"
+                r"report|analyze|analyse|determine|how|which|what)\b)|\s+and\s+"
+                r"(?=(?:compare|identify|find|calculate|show|list|measure|report|"
+                r"analyze|analyse|determine|how|which|what)\b)",
+                question,
+                flags=re.IGNORECASE,
+            )
+            if clause.strip(" ,")
+        ][:4]
+        if not clauses:
+            clauses = [question]
+        return [
+            {"id": f"step_{index}", "title": f"Investigation {index}", "question": clause}
+            for index, clause in enumerate(clauses, start=1)
+        ]
 
     def _deterministic_sql(self, question: str, schema_summary: str) -> str:
         lower = question.lower()
@@ -109,76 +328,286 @@ class AutonomousAgent:
             if line.startswith("TABLE "):
                 current = line.split()[1].rstrip(":")
                 tables[current] = set()
-            elif current and " (" in line:
-                pass
-            elif current:
-                pass
-            if current and line.startswith("TABLE "):
                 column_part = line.split(":", 1)[1] if ":" in line else ""
                 for item in column_part.split(", "):
                     if " (" in item:
                         tables[current].add(item.split(" (", 1)[0])
-        if "how many" in lower or "total number" in lower:
-            if "students" in tables:
-                return "SELECT COUNT(*) AS total_students FROM students"
+
+        if ("how many" in lower or "total number" in lower) and "students" in tables:
+            return "SELECT COUNT(*) AS total_students FROM students"
+        if "enrollment" in lower and {"students", "enrollments"} <= set(tables):
+            if (
+                "department" in tables["students"]
+                and "student_id" in tables["students"]
+                and "student_id" in tables["enrollments"]
+                and "academic_year" in tables["enrollments"]
+            ):
+                return (
+                    "SELECT s.department, e.academic_year, "
+                    "COUNT(DISTINCT e.student_id) AS enrollment_count "
+                    "FROM enrollments e JOIN students s ON s.student_id=e.student_id "
+                    "GROUP BY s.department, e.academic_year "
+                    "ORDER BY e.academic_year, s.department"
+                )
         if "department" in lower and "average" in lower:
-            if {"students", "assessments"} <= set(tables):
-                return ("SELECT s.department, ROUND(AVG(a.internal_marks + a.exam_marks + a.assignment_score) / 3.0, 2) AS average_marks "
-                        "FROM students s JOIN assessments a ON a.student_id=s.student_id "
-                        "GROUP BY s.department ORDER BY average_marks DESC")
-            if {"departments", "students", "enrollments"} <= set(tables):
-                return ("SELECT d.department_name, ROUND(AVG(e.marks), 2) AS average_marks "
-                        "FROM departments d JOIN students s ON s.department_id=d.department_id "
-                        "JOIN enrollments e ON e.student_id=s.student_id "
-                        "GROUP BY d.department_id, d.department_name ORDER BY average_marks DESC")
-        if "attendance" in lower and "attendance" in tables and "students" in tables:
-            return ("SELECT s.full_name, ROUND(a.classes_attended * 100.0 / NULLIF(a.total_classes, 0), 2) AS attendance_percent "
+            if {"students", "assessments"} <= set(tables) and {
+                "student_id", "internal_marks", "exam_marks", "assignment_score"
+            } <= tables["assessments"] and {"student_id", "department"} <= tables["students"]:
+                return (
+                    "SELECT s.department, ROUND(AVG(a.internal_marks + a.exam_marks + "
+                    "a.assignment_score) / 3.0, 2) AS average_marks "
+                    "FROM students s JOIN assessments a ON a.student_id=s.student_id "
+                    "GROUP BY s.department ORDER BY average_marks DESC"
+                )
+            if (
+                {"departments", "students", "enrollments"} <= set(tables)
+                and {"department_id", "department_name"} <= tables["departments"]
+                and {"department_id", "student_id"} <= tables["students"]
+                and {"student_id", "marks"} <= tables["enrollments"]
+            ):
+                return (
+                    "SELECT d.department_name, ROUND(AVG(e.marks), 2) AS average_marks "
+                    "FROM departments d JOIN students s ON s.department_id=d.department_id "
+                    "JOIN enrollments e ON e.student_id=s.student_id "
+                    "GROUP BY d.department_id, d.department_name ORDER BY average_marks DESC"
+                )
+        if (
+            "attendance" in lower
+            and "attendance" in tables
+            and "students" in tables
+            and "student_id" in tables["students"]
+        ):
+            required = {"student_id", "classes_attended", "total_classes"}
+            if required <= tables["attendance"]:
+                name_column = "full_name" if "full_name" in tables["students"] else "student_id"
+                return (
+                    f"SELECT s.{name_column}, ROUND(a.classes_attended * 100.0 / "
+                    "NULLIF(a.total_classes, 0), 2) AS attendance_percent "
                     "FROM attendance a JOIN students s ON s.student_id=a.student_id "
-                    "ORDER BY attendance_percent DESC")
+                    "ORDER BY attendance_percent DESC"
+                )
         if "fee" in lower or "payment" in lower:
-            if "fee_payments" in tables:
-                return ("SELECT payment_status, COUNT(*) AS payment_count, "
-                        "ROUND(SUM(total_fees), 2) AS total_fees, ROUND(SUM(amount_paid), 2) AS amount_paid "
-                        "FROM fee_payments GROUP BY payment_status")
+            if (
+                "fee_payments" in tables
+                and {"payment_status", "total_fees", "amount_paid"} <= tables["fee_payments"]
+            ):
+                return (
+                    "SELECT payment_status, COUNT(*) AS payment_count, "
+                    "ROUND(SUM(total_fees), 2) AS total_fees, "
+                    "ROUND(SUM(amount_paid), 2) AS amount_paid "
+                    "FROM fee_payments GROUP BY payment_status"
+                )
         if "students" in lower and "students" in tables:
             if "full_name" in tables["students"]:
-                if "computer science" in lower:
-                    return ("SELECT student_id, full_name, department, semester "
-                            "FROM students WHERE department='Computer Science'")
-                return "SELECT student_id, full_name, department, semester, admission_year FROM students"
-            if "name" in tables["students"]:
-                return "SELECT * FROM students"
+                if "computer science" in lower and "department" in tables["students"]:
+                    columns = [
+                        name for name in ("student_id", "full_name", "department", "semester")
+                        if name in tables["students"]
+                    ]
+                    return (
+                        "SELECT " + ", ".join(columns) + " "
+                        "FROM students WHERE department='Computer Science'"
+                    )
+                columns = [name for name in (
+                    "student_id", "full_name", "department", "semester", "admission_year"
+                ) if name in tables["students"]]
+                return "SELECT " + ", ".join(columns) + " FROM students"
+            return "SELECT * FROM students"
         if "course" in lower and "courses" in tables:
-            return "SELECT course_id, course_name, faculty_name, department FROM courses"
+            columns = [name for name in (
+                "course_id", "course_name", "faculty_name", "department"
+            ) if name in tables["courses"]]
+            return "SELECT " + ", ".join(columns) + " FROM courses" if columns else "SELECT * FROM courses"
         if "departments" in lower and "departments" in tables:
-            return "SELECT department_id, department_name, building FROM departments"
-        first_table = sorted(tables)[0] if tables else "sqlite_master"
-        return f'SELECT * FROM "{first_table}"'
+            return "SELECT * FROM departments"
+        return ""
 
-    def _build_answer(self, state: AgentState) -> str:
-        records = state["execution"]["records"]
-        if not records:
-            return "The database returned no matching records. The question may need a different filter or the requested data may not be available."
-        count = len(records)
-        return f"I found {count} record{'s' if count != 1 else ''} in the supplied SQLite database."
+    def _unsupported_reason(self, question: str, schema_summary: str) -> str | None:
+        lower = question.lower()
+        if not any(term in lower for term in ("faculty", "staff", "instructor")):
+            return None
+        if not any(term in lower for term in ("strength", "availability", "capacity", "ratio")):
+            return None
+        table_names = {
+            line.split()[1].rstrip(":").lower()
+            for line in schema_summary.splitlines()
+            if line.startswith("TABLE ")
+        }
+        if any(re.search(r"(faculty|staff|instructor)", name) for name in table_names):
+            return None
+        return (
+            "A faculty or staff roster/capacity table is not present in the active schema, "
+            "so this metric cannot be calculated from the available records."
+        )
+
+    def _recommendations(self, question: str, steps: list[dict]) -> list[str]:
+        lower = question.lower()
+        if not any(term in lower for term in ("recommend", "suggest", "attention", "declin")):
+            return []
+
+        declines = []
+        found_time_series = False
+        for step in steps:
+            records = step["execution"]["records"]
+            columns = step["execution"]["columns"]
+            department = next((name for name in columns if "department" in name.lower()), None)
+            period = next(
+                (
+                    name for name in columns
+                    if re.search(r"(^|_)(academic_year|year|semester|term|date|period)(_|$)", name, re.I)
+                ),
+                None,
+            )
+            metric = next(
+                (
+                    name for name in columns
+                    if re.search(r"(enroll|student|count|total)", name, re.I)
+                    and name not in {department, period}
+                ),
+                None,
+            )
+            if not department or not period or not metric:
+                continue
+
+            grouped: dict[str, list[tuple[tuple, str, float]]] = {}
+            for record in records:
+                value = record.get(metric)
+                period_value = record.get(period)
+                department_value = record.get(department)
+                if (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and period_value is not None
+                    and department_value is not None
+                ):
+                    period_text = str(period_value)
+                    digits = re.findall(r"\d+", period_text)
+                    sort_key = (
+                        (0, tuple(int(digit) for digit in digits), period_text.lower())
+                        if digits
+                        else (1, (period_text.lower(),), period_text.lower())
+                    )
+                    grouped.setdefault(str(department_value), []).append(
+                        (sort_key, period_text, float(value))
+                    )
+
+            for department_name, observations in grouped.items():
+                period_keys = {item[0] for item in observations}
+                if len(period_keys) < 2 or len(period_keys) != len(observations):
+                    continue
+                found_time_series = True
+                ordered = sorted(observations, key=lambda item: item[0])
+                first = ordered[0]
+                last = ordered[-1]
+                if last[2] < first[2]:
+                    decline = first[2] - last[2]
+                    declines.append(
+                        f"{department_name} decreased by {decline:g} "
+                        f"({first[2]:g} to {last[2]:g}) from {first[1]} to {last[1]}."
+                    )
+
+        if declines:
+            return [
+                "The returned period-aligned records show these declines: "
+                + " ".join(declines[:5])
+                + " Verify full period coverage before making administrative changes."
+            ]
+        if found_time_series:
+            return [
+                "No department showed a decline in the returned period-aligned records; "
+                "verify full period coverage before concluding that enrollment is stable."
+            ]
+        return [
+            "No administrative priority is recommended from these results: the returned evidence does not "
+            "contain department-level enrollment counts across multiple periods."
+        ]
+
+    def _build_answer(self, state: AgentState, steps: list[dict]) -> str:
+        findings = []
+        for step in steps:
+            records = step["execution"]["records"]
+            finding = f'{step["title"]}: {len(records)} record(s) returned.'
+            if len(records) == 1:
+                values = [
+                    f"{key}={value}"
+                    for key, value in records[0].items()
+                    if value is not None
+                ][:4]
+                if values:
+                    finding += " " + "; ".join(values) + "."
+            findings.append(finding)
+
+        failed_steps = [step for step in state["steps"] if step["status"] != "success"]
+        for step in failed_steps:
+            findings.append(f'{step["title"]}: not completed ({step.get("error", "query failed")}).')
+
+        answer = " ".join(findings)
+        question = state["question"].lower()
+        schema = state["schema_summary"].lower()
+        has_unsupported_faculty_step = any(
+            step["status"] == "unsupported" and "faculty" in step["question"].lower()
+            for step in state["steps"]
+        )
+        table_names = {
+            line.split()[1].rstrip(":")
+            for line in state["schema_summary"].splitlines()
+            if line.startswith("TABLE ")
+        }
+        has_faculty_table = any(
+            re.search(r"(faculty|staff|instructor)", table_name, re.I)
+            for table_name in table_names
+        )
+        if (
+            not has_unsupported_faculty_step
+            and "faculty" in question
+            and not has_faculty_table
+            and "faculty_name" in schema
+        ):
+            answer += (
+                " Limitation: courses include a faculty_name field, but there is no separate faculty "
+                "roster or capacity data to measure faculty strength or availability."
+            )
+        elif not has_unsupported_faculty_step and "faculty" in question and not has_faculty_table:
+            answer += (
+                " Limitation: the active schema has no faculty or staff roster, so faculty strength "
+                "or availability cannot be calculated."
+            )
+
+        recommendations = state.get("analysis", {}).get("recommendations", [])
+        if recommendations:
+            answer += " Recommendation: " + " ".join(recommendations)
+        warnings = state.get("warnings", [])
+        if warnings:
+            answer += " Notice: " + " ".join(dict.fromkeys(warnings))
+        return answer
 
     def _follow_up_questions(self, question: str) -> list[str]:
         lower = question.lower()
         if "department" in lower:
-            return ["Show the departments in a bar chart", "Which department has the highest average marks?",
-                    "List the students in the top department"]
-        return ["Show total students", "Compare departments", "Which students have attendance above 80%"]
+            return ["Compare departments by enrollment", "Show the department results as a chart"]
+        return ["Show a breakdown of these results", "Compare results across departments"]
 
-    def _finish_state(self, state: AgentState) -> dict:
+    def _finish_state(self, state: AgentState, stage: Callable[[str, str, str], None]) -> dict:
         state.setdefault("follow_up_questions", [])
         state.setdefault("answer", "The request could not be completed safely.")
-        state.setdefault("execution", {"status": "error", "records": [], "columns": [], "duration_ms": 0,
-                                       "sql": state.get("sql", ""), "validation": "Not executed"})
-        state.setdefault("analysis", {"summary": {}, "chart": None})
-        state["activities"].append({
-            "stage": "Complete",
-            "status": "error" if state.get("error") else "completed",
-            "message": state.get("error", "Agent workflow completed"),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        })
+        state.setdefault(
+            "execution",
+            {
+                "status": "error",
+                "records": [],
+                "columns": [],
+                "duration_ms": 0,
+                "sql": state.get("sql", ""),
+                "validation": "Not executed",
+            },
+        )
+        state.setdefault(
+            "analysis",
+            {"summary": {}, "chart": None, "visualizations": [], "recommendations": []},
+        )
+        stage(
+            "Complete",
+            state.get("error", "Investigation completed"),
+            "error" if state.get("error") else "completed",
+        )
         return dict(state)

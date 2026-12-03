@@ -13,7 +13,9 @@ class AgentState(TypedDict, total=False):
     question: str
     context: list[dict]
     intent: dict
-    plan: list[str]
+    plan: list[dict]
+    steps: list[dict]
+    queries: list[dict]
     schema_summary: str
     sql: str
     execution: dict
@@ -22,4 +24,5 @@ class AgentState(TypedDict, total=False):
     follow_up_questions: list[str]
     activities: list[Activity]
     error: str
+    warnings: list[str]
     attempts: int
