@@ -3,6 +3,8 @@ import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
+import requests
+
 from agent.graph import AutonomousAgent
 from agent.llm_provider import LLMProvider
 from analytics.analysis import analyse_records, detect_database_anomalies
@@ -219,6 +221,54 @@ def test_agent_uses_local_fallback_and_marks_missing_faculty_data(tmp_path):
     assert result["steps"][0]["execution"]["records"]
     assert result["steps"][1]["status"] == "unsupported"
     assert "cannot be calculated" in result["steps"][1]["error"]
+
+
+def test_offline_fallback_answers_attendance_average_and_table_list(tmp_path):
+    path = tmp_path / "attendance.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+        CREATE TABLE students (
+            student_id INTEGER PRIMARY KEY,
+            full_name TEXT,
+            department TEXT
+        );
+        CREATE TABLE attendance (
+            attendance_id INTEGER PRIMARY KEY,
+            student_id INTEGER,
+            classes_attended INTEGER,
+            total_classes INTEGER
+        );
+        INSERT INTO students VALUES (1, 'Student One', 'Science');
+        INSERT INTO students VALUES (2, 'Student Two', 'Arts');
+        INSERT INTO attendance VALUES (1, 1, 3, 4), (2, 2, 4, 4);
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    agent = AutonomousAgent(str(path))
+
+    class UnavailableProvider:
+        def plan_investigation(self, question, schema_summary):
+            raise requests.ConnectionError()
+
+        def generate_sql(self, question, schema_summary, context):
+            raise requests.ConnectionError()
+
+    agent.provider = UnavailableProvider()
+
+    attendance_result = agent.run("What is the average attendance?")
+    tables_result = agent.run("Show me the available tables")
+
+    assert attendance_result["steps"][0]["status"] == "success"
+    assert attendance_result["execution"]["records"] == [{"average_attendance": 87.5}]
+    assert any("ConnectionError" in warning for warning in attendance_result["warnings"])
+    assert tables_result["steps"][0]["status"] == "success"
+    assert [row["table_name"] for row in tables_result["execution"]["records"]] == [
+        "attendance",
+        "students",
+    ]
 
 
 def test_stream_endpoint_emits_activity_before_the_result(monkeypatch):

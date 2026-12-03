@@ -15,6 +15,11 @@ from database.schema_inspector import SchemaInspector
 from database.sql_validator import validate_readonly_sql
 
 
+def _request_failure_label(error: requests.RequestException) -> str:
+    status_code = getattr(getattr(error, "response", None), "status_code", None)
+    return f"HTTP {status_code}" if status_code is not None else type(error).__name__
+
+
 class AutonomousAgent:
     def __init__(self, database_path: str):
         self.database = DatabaseManager(database_path)
@@ -66,7 +71,15 @@ class AutonomousAgent:
             state["warnings"].append(str(exc))
             plan = self._deterministic_plan(question)
             stage("Planning operations", "Using a local plan because no model is configured", "completed")
-        except (requests.RequestException, ValueError, KeyError, TypeError):
+        except requests.RequestException as exc:
+            warning = (
+                f"The configured LLM provider request failed ({_request_failure_label(exc)}); "
+                "a bounded local plan was used."
+            )
+            state["warnings"].append(warning)
+            plan = self._deterministic_plan(question)
+            stage("Planning operations", "Using a local plan after a provider request failure", "completed")
+        except (ValueError, KeyError, TypeError):
             state["warnings"].append(
                 "The model planner was unavailable or returned an invalid plan; a bounded local plan was used."
             )
@@ -209,24 +222,29 @@ class AutonomousAgent:
                 sql = self._deterministic_sql(step_question, state["schema_summary"])
                 if not sql:
                     execution["error"] = (
-                        "No safe local SQL pattern matches this question; configure an LLM provider "
-                        "or refine the question."
+                        "The LLM is not configured and no safe local SQL pattern matches this question; "
+                        "configure a provider or refine the question."
                     )
                     stage("Generating SQL", f"{title}: {execution['error']}", "error")
                     break
                 stage("Generating SQL", f"{title}: using local SQL generation", "completed")
-            except requests.RequestException:
-                warning = "The SQL model was unavailable; local SQL generation was used for this step."
+            except requests.RequestException as exc:
+                failure = _request_failure_label(exc)
+                warning = (
+                    f"The configured LLM provider request failed ({failure}); "
+                    "local SQL generation was attempted."
+                )
                 if warning not in state["warnings"]:
                     state["warnings"].append(warning)
                 sql = self._deterministic_sql(step_question, state["schema_summary"])
                 if not sql:
                     execution["error"] = (
-                        "No safe local SQL pattern matches this question; the model was unavailable."
+                        "The database schema was inspected successfully, but the configured LLM provider "
+                        f"request failed ({failure}) and no safe local SQL pattern matches this question."
                     )
                     stage("Generating SQL", f"{title}: {execution['error']}", "error")
                     break
-                stage("Generating SQL", f"{title}: using local SQL after a model error", "completed")
+                stage("Generating SQL", f"{title}: using local SQL after provider failure", "completed")
             else:
                 stage("Generating SQL", f"{title}: SQL generated", "completed")
 
@@ -333,8 +351,87 @@ class AutonomousAgent:
                     if " (" in item:
                         tables[current].add(item.split(" (", 1)[0])
 
-        if ("how many" in lower or "total number" in lower) and "students" in tables:
-            return "SELECT COUNT(*) AS total_students FROM students"
+        if (
+            re.search(r"\b(?:show|list|what|which|display)\b", lower)
+            and re.search(r"\b(?:available\s+)?tables?\b", lower)
+        ):
+            escaped_names = [name.replace("'", "''") for name in sorted(tables)]
+            value_rows = ", ".join("('" + name + "')" for name in escaped_names)
+            if value_rows:
+                return f"SELECT column1 AS table_name FROM (VALUES {value_rows})"
+
+        if "attendance" in lower and re.search(r"\b(?:average|avg|mean)\b", lower):
+            attendance_columns = tables.get("attendance", set())
+            if {"classes_attended", "total_classes"} <= attendance_columns:
+                if (
+                    "department" in lower
+                    and "students" in tables
+                    and {"student_id", "department"} <= tables["students"]
+                    and "student_id" in attendance_columns
+                ):
+                    return (
+                        "SELECT s.department, ROUND(AVG(100.0 * a.classes_attended / "
+                        "NULLIF(a.total_classes, 0)), 2) AS average_attendance "
+                        "FROM attendance a JOIN students s ON s.student_id=a.student_id "
+                        "WHERE a.total_classes > 0 GROUP BY s.department "
+                        "ORDER BY average_attendance DESC"
+                    )
+                return (
+                    "SELECT ROUND(AVG(100.0 * classes_attended / NULLIF(total_classes, 0)), 2) "
+                    "AS average_attendance FROM attendance WHERE total_classes > 0"
+                )
+            if "attendance_percent" in tables.get("students", set()):
+                return (
+                    "SELECT ROUND(AVG(attendance_percent), 2) AS average_attendance "
+                    "FROM students WHERE attendance_percent IS NOT NULL"
+                )
+            if "attendance_percent" in attendance_columns:
+                return (
+                    "SELECT ROUND(AVG(attendance_percent), 2) AS average_attendance "
+                    "FROM attendance WHERE attendance_percent IS NOT NULL"
+                )
+
+        if re.search(r"\b(?:count|how many|total number of)\b", lower):
+            count_targets = {
+                "students": ("student", "students"),
+                "courses": ("course", "courses"),
+                "departments": ("department", "departments"),
+                "enrollments": ("enrollment", "enrollments"),
+                "attendance": ("attendance", "attendances"),
+                "assessments": ("assessment", "assessments"),
+                "fee_payments": ("payment", "payments", "fee payment", "fee payments"),
+            }
+            target = next(
+                (
+                    table for table, terms in count_targets.items()
+                    if table in tables and any(
+                        re.search(rf"\b{re.escape(term)}\b", lower) for term in terms
+                    )
+                ),
+                None,
+            )
+            if target:
+                alias = {
+                    "students": "students",
+                    "courses": "courses",
+                    "departments": "departments",
+                    "enrollments": "enrollments",
+                    "attendance": "attendance",
+                    "assessments": "assessments",
+                    "fee_payments": "payments",
+                }[target]
+                return f'SELECT COUNT(*) AS total_{alias} FROM "{target}"'
+
+        if (
+            "students" in lower
+            and "by department" in lower
+            and {"students"} <= set(tables)
+            and "department" in tables["students"]
+        ):
+            return (
+                "SELECT department, COUNT(*) AS student_count FROM students "
+                "GROUP BY department ORDER BY student_count DESC"
+            )
         if "enrollment" in lower and {"students", "enrollments"} <= set(tables):
             if (
                 "department" in tables["students"]
