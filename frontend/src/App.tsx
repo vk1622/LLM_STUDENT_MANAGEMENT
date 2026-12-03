@@ -779,125 +779,6 @@ function App() {
     );
   }
 
-  function WorkspacePage({
-    messages: chatMessages,
-    activities: currentActivities,
-    question: currentQuestion,
-    submitting: isSubmitting,
-    error,
-    onQuestionChange,
-    onSubmit,
-  }: {
-    messages: ChatMessage[];
-    activities: AgentActivity[];
-    question: string;
-    submitting: boolean;
-    error: string;
-    onQuestionChange: (value: string) => void;
-    onSubmit: (event: FormEvent<HTMLFormElement>) => void;
-  }) {
-    const suggestions = [
-      "How many students are in the database?",
-      "Show me the available tables",
-      "What is the average attendance?",
-    ];
-
-    return (
-      <div className="workspace-layout">
-        <section className="chat-panel">
-          <div className="chat-toolbar">
-            <div className="assistant-avatar">Y</div>
-            <div>
-              <strong>Database assistant</strong>
-              <span>Answers are grounded in your database</span>
-            </div>
-            <span className="read-only-badge">READ ONLY</span>
-          </div>
-
-          <div className="chat-messages" aria-live="polite">
-            {chatMessages.length === 0 ? (
-              <div className="chat-welcome">
-                <div className="welcome-mark">Y</div>
-                <h2>What would you like to know?</h2>
-                <p>Ask a question about the university data. You can inspect the SQL behind every answer.</p>
-                <div className="suggestion-list">
-                  {suggestions.map((suggestion) => (
-                    <button
-                      className="suggestion-chip"
-                      key={suggestion}
-                      onClick={() => onQuestionChange(suggestion)}
-                      type="button"
-                    >
-                      {suggestion} <span aria-hidden="true">↗</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ) : (
-              chatMessages.map((message) => (
-                <article className={`chat-message ${message.role}`} key={message.id}>
-                  <div className="message-avatar">{message.role === "assistant" ? "Y" : "YOU"}</div>
-                  <div className="message-body">
-                    <span className="message-author">{message.role === "assistant" ? "Yantrix" : "You"}</span>
-                    <p className="message-text">{message.text}</p>
-                    {message.result && <QueryDetails result={message.result} onAsk={onQuestionChange} />}
-                  </div>
-                </article>
-              ))
-            )}
-            {isSubmitting && (
-              <div className="assistant-thinking" role="status">
-                <span className="spinner" /> Investigating your question…
-              </div>
-            )}
-          </div>
-
-          {error && <ErrorBanner message={error} />}
-
-          <form className="chat-composer" onSubmit={onSubmit}>
-            <label className="sr-only" htmlFor="question-input">Ask about your database</label>
-            <textarea
-              id="question-input"
-              maxLength={2000}
-              onChange={(event) => onQuestionChange(event.target.value)}
-              placeholder="Ask a question about your data…"
-              rows={2}
-              value={currentQuestion}
-            />
-            <div className="composer-footer">
-              <span>Read-only SQL · Your data is not modified</span>
-              <button
-                className="button button-primary"
-                disabled={isSubmitting || !currentQuestion.trim()}
-                type="submit"
-              >
-                {isSubmitting ? "Working…" : "Send question"}
-                <span aria-hidden="true">↗</span>
-              </button>
-            </div>
-          </form>
-        </section>
-
-        <aside className="workspace-aside">
-          <div className="aside-card">
-            <div className="section-title compact">
-              <div><h3>Live agent activity</h3><p>Steps update as the investigation runs.</p></div>
-              {isSubmitting && <span className="live-indicator">LIVE</span>}
-            </div>
-            <ActivityList activities={currentActivities} />
-          </div>
-          <div className="aside-card safety-card">
-            <span className="safety-mark">✓</span>
-            <div>
-              <strong>Evidence first</strong>
-              <p>Each query is validated as read-only, and unsupported data is called out.</p>
-            </div>
-          </div>
-        </aside>
-      </div>
-    );
-  }
-
   function AnalyticsPage({
     tables,
     selectedTable: currentSelection,
@@ -1207,6 +1088,125 @@ function App() {
 interface TableSummaryLike {
   name: string;
   row_count: number;
+}
+
+function WorkspacePage({
+  messages: chatMessages,
+  activities: currentActivities,
+  question: currentQuestion,
+  submitting: isSubmitting,
+  error,
+  onQuestionChange,
+  onSubmit,
+}: {
+  messages: ChatMessage[];
+  activities: AgentActivity[];
+  question: string;
+  submitting: boolean;
+  error: string;
+  onQuestionChange: (value: string) => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+}) {
+  const suggestions = [
+    "How many students are in the database?",
+    "Show me the available tables",
+    "What is the average attendance?",
+  ];
+
+  return (
+    <div className="workspace-layout">
+      <section className="chat-panel">
+        <div className="chat-toolbar">
+          <div className="assistant-avatar">Y</div>
+          <div>
+            <strong>Database assistant</strong>
+            <span>Answers are grounded in your database</span>
+          </div>
+          <span className="read-only-badge">READ ONLY</span>
+        </div>
+
+        <div className="chat-messages" aria-live="polite">
+          {chatMessages.length === 0 ? (
+            <div className="chat-welcome">
+              <div className="welcome-mark">Y</div>
+              <h2>What would you like to know?</h2>
+              <p>Ask a question about the university data. You can inspect the SQL behind every answer.</p>
+              <div className="suggestion-list">
+                {suggestions.map((suggestion) => (
+                  <button
+                    className="suggestion-chip"
+                    key={suggestion}
+                    onClick={() => onQuestionChange(suggestion)}
+                    type="button"
+                  >
+                    {suggestion} <span aria-hidden="true">↗</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            chatMessages.map((message) => (
+              <article className={`chat-message ${message.role}`} key={message.id}>
+                <div className="message-avatar">{message.role === "assistant" ? "Y" : "YOU"}</div>
+                <div className="message-body">
+                  <span className="message-author">{message.role === "assistant" ? "Yantrix" : "You"}</span>
+                  <p className="message-text">{message.text}</p>
+                  {message.result && <QueryDetails result={message.result} onAsk={onQuestionChange} />}
+                </div>
+              </article>
+            ))
+          )}
+          {isSubmitting && (
+            <div className="assistant-thinking" role="status">
+              <span className="spinner" /> Investigating your question…
+            </div>
+          )}
+        </div>
+
+        {error && <ErrorBanner message={error} />}
+
+        <form className="chat-composer" onSubmit={onSubmit}>
+          <label className="sr-only" htmlFor="question-input">Ask about your database</label>
+          <textarea
+            id="question-input"
+            maxLength={2000}
+            onChange={(event) => onQuestionChange(event.target.value)}
+            placeholder="Ask a question about your data…"
+            rows={2}
+            value={currentQuestion}
+          />
+          <div className="composer-footer">
+            <span>Read-only SQL · Your data is not modified</span>
+            <button
+              className="button button-primary"
+              disabled={isSubmitting || !currentQuestion.trim()}
+              type="submit"
+            >
+              {isSubmitting ? "Working…" : "Send question"}
+              <span aria-hidden="true">↗</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <aside className="workspace-aside">
+        <div className="aside-card">
+          <div className="section-title compact">
+            <div><h3>Live agent activity</h3><p>Steps update as the investigation runs.</p></div>
+            {isSubmitting && <span className="live-indicator">LIVE</span>}
+          </div>
+          <ActivityList activities={currentActivities} />
+        </div>
+        <div className="aside-card safety-card">
+          <span className="safety-mark">✓</span>
+          <div>
+            <strong>Evidence first</strong>
+            <p>Each query is validated as read-only, and unsupported data is called out.</p>
+          </div>
+        </div>
+      </aside>
+    </div>
+  );
 }
 
 function MetricCard({
