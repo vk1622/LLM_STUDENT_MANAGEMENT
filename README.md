@@ -20,7 +20,7 @@ python run.py
 
 Open the React app at `http://127.0.0.1:5173` and FastAPI docs at `http://127.0.0.1:8000/docs`.
 
-The Vercel build runs the Vite production build and serves its static output through FastAPI. Deploy from the repository root. The SQLite fixture fallback on Vercel is temporary and is not persistent storage.
+Vercel deploys two services from the repository root: the FastAPI API serves `/api/*`, and the Vite frontend serves all other paths. The API service uses `backend.main:app`; the frontend service builds from `frontend/package.json`. The SQLite fixture fallback on Vercel is temporary and is not persistent storage.
 
 ## LLM configuration
 
