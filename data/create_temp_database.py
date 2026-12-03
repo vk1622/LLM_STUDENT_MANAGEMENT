@@ -5,10 +5,12 @@ DATA_DIR = Path(__file__).resolve().parent
 DB_PATH = DATA_DIR / "temp_university.db"
 
 
-def create_database() -> Path:
-    if DB_PATH.exists():
-        DB_PATH.unlink()
-    connection = sqlite3.connect(DB_PATH)
+def create_database(database_path: str | Path = DB_PATH) -> Path:
+    target_path = Path(database_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    if target_path.exists():
+        target_path.unlink()
+    connection = sqlite3.connect(target_path)
     connection.executescript(
         """
         CREATE TABLE departments (
@@ -77,10 +79,10 @@ def create_database() -> Path:
         (7, 1005, 4, "2025-S1", 79.0, "B"), (8, 1006, 4, "2025-S2", 94.0, "A"),
         (9, 1007, 5, "2025-S1", 71.0, "B"), (10, 1008, 5, "2025-S2", 89.0, "A"),
     ]
-    connection.executemany("INSERT INTO enrollments VALUES (?, ?, ?, ?, ?)", enrollments)
+    connection.executemany("INSERT INTO enrollments VALUES (?, ?, ?, ?, ?, ?)", enrollments)
     connection.commit()
     connection.close()
-    return DB_PATH
+    return target_path
 
 
 if __name__ == "__main__":

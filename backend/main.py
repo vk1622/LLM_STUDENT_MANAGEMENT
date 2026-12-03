@@ -1,3 +1,7 @@
+import os
+import tempfile
+from pathlib import Path
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -13,9 +17,20 @@ app = FastAPI(title="Autonomous University Intelligence System", version="1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 memory = ConversationMemory()
-database_path = resolve_database_path()
-if not database_path.exists():
-    database_path = create_database()
+
+
+def initialize_database_path(database_path: Path) -> Path:
+    if database_path.exists():
+        return database_path
+    if os.getenv("VERCEL"):
+        runtime_database_path = Path(tempfile.gettempdir()) / "yantrix_temp_university.db"
+        if not runtime_database_path.exists():
+            return create_database(runtime_database_path)
+        return runtime_database_path
+    return create_database()
+
+
+database_path = initialize_database_path(resolve_database_path())
 
 database = DatabaseManager(database_path)
 inspector = SchemaInspector(database)
