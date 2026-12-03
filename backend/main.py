@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from agent.graph import AutonomousAgent
 from agent.memory import ConversationMemory
@@ -127,3 +128,8 @@ def history_item(query_id: int):
         if record["query_id"] == query_id:
             return record
     raise HTTPException(status_code=404, detail="Query history item not found")
+
+
+frontend_dist = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+if frontend_dist.is_dir():
+    app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="frontend")

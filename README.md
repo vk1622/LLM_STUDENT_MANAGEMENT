@@ -1,6 +1,6 @@
 # Autonomous University Intelligence System
 
-A modular FastAPI/Streamlit agentic application for safe, schema-driven SQLite investigation.
+A FastAPI and React application for safe, schema-driven SQLite investigation.
 
 ## Temporary database
 
@@ -14,10 +14,13 @@ py -3.14 -m venv .venv
 python -m pip install -r requirements.txt
 copy .env.example .env
 python data/create_temp_database.py
+npm --prefix frontend install
 python run.py
 ```
 
-Open Streamlit at `http://127.0.0.1:8501` and FastAPI docs at `http://127.0.0.1:8000/docs`.
+Open the React app at `http://127.0.0.1:5173` and FastAPI docs at `http://127.0.0.1:8000/docs`.
+
+The Vercel build runs the Vite production build and serves its static output through FastAPI. Deploy from the repository root. The SQLite fixture fallback on Vercel is temporary and is not persistent storage.
 
 ## LLM configuration
 
